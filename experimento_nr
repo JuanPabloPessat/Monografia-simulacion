@@ -2,31 +2,183 @@ import torch
 import torch.nn as nn
 
 
-def alterar_estado(estados: torch.Tensor, alpha: float = ALPHA) -> torch.Tensor:
-    tamano_lote, dim_estado = estados.shape
-    mantener_limpio = (torch.rand(tamano_lote, 1, device=estados.device) < alfa)
-    factores_ruido = torch.empty((tamano_lote, dim_estado), device=estados.device).uniform_(0.8, 1.2)
+def perturbar_estado(
+    estados: torch.Tensor,
+    probabilidad_sin_perturbacion: float = ALPHA,
+) -> torch.Tensor:
+    cantidad_estados, dimension_estado = estados.shape
+    usar_estado_original = (
+        torch.rand(cantidad_estados, 1, device=estados.device)
+        < probabilidad_sin_perturbacion
+    )
+    factores_ruido = torch.empty(
+        (cantidad_estados, dimension_estado),
+        device=estados.device,
+    ).uniform_(0.8, 1.2)
     estados_perturbados = estados * factores_ruido
-    return torch.where(mantener_limpio, estados, estados_perturbados)
+    return torch.where(usar_estado_original, estados, estados_perturbados)
 
 
 class ActorCriticoNR(nn.Module):
-    def __init__(self, dim_estado: int, dim_accion: int, dim_oculta: int = 64):
+    def __init__(
+        self,
+        dimension_estado: int,
+        cantidad_acciones: int,
+        dimension_oculta: int = 64,
+    ):
         super().__init__()
         self.extractor_caracteristicas = nn.Sequential(
-            nn.Linear(dim_estado, dim_oculta),
+            nn.Linear(dimension_estado, dimension_oculta),
             nn.Tanh(),
-            nn.Linear(dim_oculta, dim_oculta),
+            nn.Linear(dimension_oculta, dimension_oculta),
             nn.Tanh()
         )
-        self.actor = nn.Linear(dim_oculta, dim_accion)
-        self.critico = nn.Linear(dim_oculta, 1)
+        self.actor = nn.Linear(dimension_oculta, cantidad_acciones)
+        self.critico = nn.Linear(dimension_oculta, 1)
 
-    def obtener_caracteristicas(self, s: torch.Tensor) -> torch.Tensor:
-        return self.extractor_caracteristicas(s)
+    def obtener_caracteristicas(self, estado: torch.Tensor) -> torch.Tensor:
+        return self.extractor_caracteristicas(estado)
 
-    def forward(self, s: torch.Tensor):
-        h = self.obtener_caracteristicas(s)
-        logits = self.actor(h)
-        valor = self.critico(h)
-        return logits, valor, h
+    def forward(self, estado: torch.Tensor):
+        representacion = self.obtener_caracteristicas(estado)
+        puntajes_acciones = self.actor(representacion)
+        valor_estado = self.critico(representacion)
+        return puntajes_acciones, valor_estado, representacion
+
+
+def entrenar_ppo(
+    usar_nr: bool = False,
+    numero_episodios: int = EPISODIOS_TOTALES,
+):
+    entorno = gym.make(NOMBRE_ENTORNO)
+    entorno.reset(seed=SEMILLA)
+    dimension_estado = entorno.observation_space.shape[0]
+    cantidad_acciones = entorno.action_space.n
+
+    modelo = ActorCriticoNR(dimension_estado, cantidad_acciones).to(DISPOSITIVO)
+    optimizador = torch.optim.Adam(modelo.parameters(), lr=TASA_APRENDIZAJE)
+
+    historial_recompensas = []
+    estados_lote, acciones_lote, logprobabilidades_lote = [], [], []
+    recompensas_lote, episodios_terminados_lote, valores_lote = [], [], []
+
+    for numero_episodio in range(numero_episodios):
+        estado_actual, _ = entorno.reset()
+        recompensa_episodio = 0
+        episodio_terminado = False
+
+        while not episodio_terminado:
+            estado_tensor = torch.FloatTensor(estado_actual).unsqueeze(0).to(DISPOSITIVO)
+            with torch.no_grad():
+                estado_entrada = (
+                    perturbar_estado(estado_tensor, probabilidad_sin_perturbacion=ALPHA)
+                    if usar_nr
+                    else estado_tensor
+                )
+                puntajes_acciones, valor_estado, _ = modelo(estado_entrada)
+                distribucion_acciones = Categorical(logits=puntajes_acciones)
+                accion_elegida = distribucion_acciones.sample()
+                logprobabilidad_accion = distribucion_acciones.log_prob(accion_elegida)
+
+            (
+                siguiente_estado,
+                recompensa,
+                fin_natural,
+                truncado,
+                _,
+            ) = entorno.step(accion_elegida.item())
+            episodio_terminado = fin_natural or truncado
+
+            estados_lote.append(estado_actual)
+            acciones_lote.append(accion_elegida.item())
+            logprobabilidades_lote.append(logprobabilidad_accion.item())
+            recompensas_lote.append(recompensa)
+            episodios_terminados_lote.append(episodio_terminado)
+            valores_lote.append(valor_estado.item())
+
+            estado_actual = siguiente_estado
+            recompensa_episodio += recompensa
+
+        historial_recompensas.append(recompensa_episodio)
+
+        if (numero_episodio + 1) % 10 == 0:
+            retornos = []
+            retorno_acumulado = 0
+            for recompensa, episodio_terminado in zip(
+                reversed(recompensas_lote),
+                reversed(episodios_terminados_lote),
+            ):
+                if episodio_terminado:
+                    retorno_acumulado = 0
+                retorno_acumulado = recompensa + GAMMA * retorno_acumulado
+                retornos.insert(0, retorno_acumulado)
+
+            estados_tensor = torch.FloatTensor(np.array(estados_lote)).to(DISPOSITIVO)
+            acciones_tensor = torch.LongTensor(acciones_lote).to(DISPOSITIVO)
+            logprobabilidades_anteriores = torch.FloatTensor(
+                logprobabilidades_lote
+            ).to(DISPOSITIVO)
+            retornos_tensor = torch.FloatTensor(retornos).to(DISPOSITIVO)
+            valores_estimados = torch.FloatTensor(valores_lote).to(DISPOSITIVO)
+
+            ventajas = retornos_tensor - valores_estimados
+            ventajas = (ventajas - ventajas.mean()) / (ventajas.std() + 1e-8)
+
+            for _ in range(EPOCAS_ACTUALIZACION):
+                if usar_nr:
+                    estados_perturbados = perturbar_estado(
+                        estados_tensor,
+                        probabilidad_sin_perturbacion=ALPHA,
+                    )
+                    puntajes_acciones, valores_estimados, representacion_perturbada = (
+                        modelo(estados_perturbados)
+                    )
+                    representacion_original = modelo.obtener_caracteristicas(estados_tensor)
+                    perdida_fm = F.mse_loss(
+                        representacion_original,
+                        representacion_perturbada,
+                    )
+                else:
+                    puntajes_acciones, valores_estimados, _ = modelo(estados_tensor)
+                    perdida_fm = torch.tensor(0.0, device=DISPOSITIVO)
+
+                distribucion_acciones = Categorical(logits=puntajes_acciones)
+                logprobabilidades_nuevas = distribucion_acciones.log_prob(acciones_tensor)
+                razon_probabilidades = torch.exp(
+                    logprobabilidades_nuevas - logprobabilidades_anteriores
+                )
+
+                objetivo_sin_recorte = razon_probabilidades * ventajas
+                objetivo_recortado = torch.clamp(
+                    razon_probabilidades,
+                    1.0 - EPSILON_RECORTE,
+                    1.0 + EPSILON_RECORTE,
+                ) * ventajas
+                perdida_actor = -torch.min(
+                    objetivo_sin_recorte,
+                    objetivo_recortado,
+                ).mean()
+                perdida_critico = F.mse_loss(
+                    valores_estimados.squeeze(-1),
+                    retornos_tensor,
+                )
+
+                perdida_total = (
+                    perdida_actor
+                    + 0.5 * perdida_critico
+                    + (BETA * perdida_fm if usar_nr else 0.0)
+                )
+
+                optimizador.zero_grad()
+                perdida_total.backward()
+                optimizador.step()
+
+            estados_lote.clear()
+            acciones_lote.clear()
+            logprobabilidades_lote.clear()
+            recompensas_lote.clear()
+            episodios_terminados_lote.clear()
+            valores_lote.clear()
+
+    entorno.close()
+    return modelo, historial_recompensas
