@@ -1,0 +1,32 @@
+import torch
+import torch.nn as nn
+
+
+def alterar_estado(estados: torch.Tensor, alpha: float = ALPHA) -> torch.Tensor:
+    tamano_lote, dim_estado = estados.shape
+    mantener_limpio = (torch.rand(tamano_lote, 1, device=estados.device) < alfa)
+    factores_ruido = torch.empty((tamano_lote, dim_estado), device=estados.device).uniform_(0.8, 1.2)
+    estados_perturbados = estados * factores_ruido
+    return torch.where(mantener_limpio, estados, estados_perturbados)
+
+
+class ActorCriticoNR(nn.Module):
+    def __init__(self, dim_estado: int, dim_accion: int, dim_oculta: int = 64):
+        super().__init__()
+        self.extractor_caracteristicas = nn.Sequential(
+            nn.Linear(dim_estado, dim_oculta),
+            nn.Tanh(),
+            nn.Linear(dim_oculta, dim_oculta),
+            nn.Tanh()
+        )
+        self.actor = nn.Linear(dim_oculta, dim_accion)
+        self.critico = nn.Linear(dim_oculta, 1)
+
+    def obtener_caracteristicas(self, s: torch.Tensor) -> torch.Tensor:
+        return self.extractor_caracteristicas(s)
+
+    def forward(self, s: torch.Tensor):
+        h = self.obtener_caracteristicas(s)
+        logits = self.actor(h)
+        valor = self.critico(h)
+        return logits, valor, h
