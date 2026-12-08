@@ -1,5 +1,4 @@
 import random
-from pathlib import Path
 
 import gymnasium as gym
 import matplotlib.pyplot as plt
@@ -10,7 +9,7 @@ import torch.nn.functional as F
 from torch.distributions import Categorical
 
 
-SEMILLA_ALEATORIA = 42
+SEMILLAS_EXPERIMENTO = [42, 100, 777]
 ID_ENTORNO = "CartPole-v1"
 
 DIMENSION_ESTADO = 4
@@ -20,6 +19,7 @@ LIMITE_SUPERIOR_PERTURBACION = 1.2
 
 COEFICIENTE_PERDIDA_CARACTERISTICAS = 0.3
 NUMERO_MUESTRAS_MONTE_CARLO = 10
+VALORES_MUESTRAS_MC = [1, 3, 5, 10, 20]
 
 PASOS_TOTALES_ENTRENAMIENTO = 100_000
 PASOS_POR_ACTUALIZACION = 2048
@@ -30,7 +30,7 @@ EPOCAS_POR_ACTUALIZACION = 10
 TAMANO_MINILOTE = 64
 
 CANTIDAD_EPISODIOS_EVALUACION = 50
-MOSTRAR_GRAFICOS = True
+MOSTRAR_GRAFICOS = False
 
 DISPOSITIVO_COMPUTO = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
@@ -82,8 +82,11 @@ class RedActorCritico(nn.Module):
         return puntajes_acciones, valor_estado, representacion
 
 
-def entrenar_ppo(usar_aleatorizacion_red: bool = False):
-    fijar_semillas_aleatorias(SEMILLA_ALEATORIA)
+def entrenar_ppo(
+    usar_aleatorizacion_red: bool = False,
+    semilla: int = 42,
+):
+    fijar_semillas_aleatorias(semilla)
 
     entorno = gym.make(ID_ENTORNO)
     dimension_estado = entorno.observation_space.shape[0]
@@ -100,7 +103,7 @@ def entrenar_ppo(usar_aleatorizacion_red: bool = False):
     )
 
     historial_recompensas = []
-    recompensas_ventana = []
+
     estados_lote = []
     estados_politica_lote = []
     acciones_lote = []
@@ -111,7 +114,7 @@ def entrenar_ppo(usar_aleatorizacion_red: bool = False):
     valores_bootstrap_lote = []
     valores_estado_lote = []
 
-    estado, _ = entorno.reset(seed=SEMILLA_ALEATORIA)
+    estado, _ = entorno.reset(seed=semilla)
     recompensa_episodio = 0.0
     episodios_completados = 0
 
@@ -144,7 +147,6 @@ def entrenar_ppo(usar_aleatorizacion_red: bool = False):
         ) = entorno.step(accion_elegida.item())
 
         episodio_terminado = fin_natural or truncado
-
         valor_bootstrap = 0.0
 
         if truncado and not fin_natural:
@@ -181,22 +183,12 @@ def entrenar_ppo(usar_aleatorizacion_red: bool = False):
 
         if episodio_terminado:
             historial_recompensas.append(recompensa_episodio)
-            recompensas_ventana.append(recompensa_episodio)
             episodios_completados += 1
 
             estado, _ = entorno.reset(
-                seed=SEMILLA_ALEATORIA + episodios_completados
+                seed=semilla + episodios_completados
             )
             recompensa_episodio = 0.0
-
-            if episodios_completados % 10 == 0:
-                promedio = float(np.mean(recompensas_ventana[-10:]))
-                print(
-                    f"{'PPO + NR' if usar_aleatorizacion_red else 'PPO':<8}"
-                    f" | pasos {paso:>6} | "
-                    f"episodios {episodios_completados:>4} | "
-                    f"promedio ultimos 10: {promedio:6.1f}"
-                )
 
         if (
             paso % PASOS_POR_ACTUALIZACION == 0
@@ -401,13 +393,17 @@ def evaluar_agente(
     modelo_actor_critico: RedActorCritico,
     usar_monte_carlo: bool,
     escala_estado: np.ndarray,
+    numero_muestras_mc: int = NUMERO_MUESTRAS_MONTE_CARLO,
     numero_episodios: int = CANTIDAD_EPISODIOS_EVALUACION,
+    semilla_base_eval: int = 2000,
 ):
     entorno = gym.make(ID_ENTORNO)
     recompensas_episodios = []
 
     for indice_episodio in range(numero_episodios):
-        estado_actual, _ = entorno.reset(seed=2000 + indice_episodio)
+        semilla_episodio = semilla_base_eval + indice_episodio
+        fijar_semillas_aleatorias(semilla_episodio)
+        estado_actual, _ = entorno.reset(seed=semilla_episodio)
         recompensa_episodio = 0.0
         episodio_terminado = False
 
@@ -424,7 +420,7 @@ def evaluar_agente(
                     probabilidades = predecir_monte_carlo(
                         modelo_actor_critico,
                         estado_tensor,
-                        NUMERO_MUESTRAS_MONTE_CARLO,
+                        numero_muestras_mc,
                     )
                 else:
                     logits, _, _ = modelo_actor_critico(estado_tensor)
@@ -456,125 +452,309 @@ def evaluar_agente(
 
 
 if __name__ == "__main__":
-    print(f"Dispositivo: {DISPOSITIVO_COMPUTO}")
-    print("\nEntrenando PPO estandar...")
-    modelo_base, historial_ppo_estandar = entrenar_ppo(
-        usar_aleatorizacion_red=False
-    )
-
-    print("\nEntrenando PPO + Network Randomization...")
-    modelo_aleatorizado, historial_ppo_aleatorizado = entrenar_ppo(
-        usar_aleatorizacion_red=True
-    )
-
-    escenarios = {
+    escenarios_evaluacion = {
         "Original": np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32),
         "Dominio A": np.array([1.1, 0.9, 1.1, 0.9], dtype=np.float32),
         "Dominio B": np.array([1.2, 0.8, 1.2, 0.8], dtype=np.float32),
         "Dominio C": np.array([1.3, 0.7, 1.3, 0.7], dtype=np.float32),
     }
 
-    modelos = {
-        "PPO Estandar": (modelo_base, False),
-        "PPO + NR (Monte Carlo)": (modelo_aleatorizado, True),
+    resultados_ppo_estandar = {
+        nombre_escenario: [] for nombre_escenario in escenarios_evaluacion
+    }
+    resultados_ppo_nr = {
+        nombre_escenario: [] for nombre_escenario in escenarios_evaluacion
     }
 
-    resultados = {}
+    recompensas_medias_por_cantidad_muestras = {
+        cantidad_muestras: [] for cantidad_muestras in VALORES_MUESTRAS_MC
+    }
+    desviaciones_episodios_por_cantidad_muestras = {
+        cantidad_muestras: [] for cantidad_muestras in VALORES_MUESTRAS_MC
+    }
 
-    for nombre_modelo, (
-        modelo_actor_critico,
-        usar_inferencia_monte_carlo,
-    ) in modelos.items():
-        resultados[nombre_modelo] = {}
+    historiales_ppo_estandar = []
+    historiales_ppo_nr = []
 
-        print(f"\n=== EVALUACION {nombre_modelo.upper()} ===")
+    for semilla in SEMILLAS_EXPERIMENTO:
+        print(f"\nEntrenando PPO con semilla {semilla}")
+        modelo_ppo_estandar, historial_ppo_estandar = entrenar_ppo(
+            usar_aleatorizacion_red=False,
+            semilla=semilla,
+        )
+        print(f"\nEntrenando PPO + NR con semilla {semilla}")
+        modelo_ppo_nr, historial_ppo_nr = entrenar_ppo(
+            usar_aleatorizacion_red=True,
+            semilla=semilla,
+        )
 
-        for nombre_escenario, escala in escenarios.items():
-            media, desviacion = evaluar_agente(
-                modelo_actor_critico,
-                usar_inferencia_monte_carlo,
-                escala,
+        historiales_ppo_estandar.append(historial_ppo_estandar)
+        historiales_ppo_nr.append(historial_ppo_nr)
+
+        for nombre_escenario, escala_estado in escenarios_evaluacion.items():
+            recompensa_media_ppo_estandar, _ = evaluar_agente(
+                modelo_ppo_estandar,
+                usar_monte_carlo=False,
+                escala_estado=escala_estado,
                 numero_episodios=CANTIDAD_EPISODIOS_EVALUACION,
             )
-
-            resultados[nombre_modelo][nombre_escenario] = (
-                media,
-                desviacion,
+            recompensa_media_ppo_nr, _ = evaluar_agente(
+                modelo_ppo_nr,
+                usar_monte_carlo=True,
+                escala_estado=escala_estado,
+                numero_muestras_mc=NUMERO_MUESTRAS_MONTE_CARLO,
+                numero_episodios=CANTIDAD_EPISODIOS_EVALUACION,
             )
-
-            print(
-                f"{nombre_escenario:<15} | "
-                f"{media:6.1f} +/- {desviacion:5.1f}"
+            resultados_ppo_estandar[nombre_escenario].append(
+                recompensa_media_ppo_estandar
             )
+            resultados_ppo_nr[nombre_escenario].append(recompensa_media_ppo_nr)
+
+        escala_dominio_c = escenarios_evaluacion["Dominio C"]
+        for cantidad_muestras in VALORES_MUESTRAS_MC:
+            recompensa_media, desviacion_episodios = evaluar_agente(
+                modelo_ppo_nr,
+                usar_monte_carlo=True,
+                escala_estado=escala_dominio_c,
+                numero_muestras_mc=cantidad_muestras,
+                numero_episodios=CANTIDAD_EPISODIOS_EVALUACION,
+            )
+            recompensas_medias_por_cantidad_muestras[
+                cantidad_muestras
+            ].append(recompensa_media)
+            desviaciones_episodios_por_cantidad_muestras[
+                cantidad_muestras
+            ].append(desviacion_episodios)
+
+    print("\n=== TABLA 1: GENERALIZACION POR DOMINIO (MEDIA +/- STD SOBRE 3 SEMILLAS) ===")
+    print(f"{'Escenario':<15} | {'PPO Estandar':<18} | {'PPO + NR (M=10)':<18}")
+    print("-" * 58)
+    for nombre_escenario in escenarios_evaluacion:
+        media_ppo_estandar = float(
+            np.mean(resultados_ppo_estandar[nombre_escenario])
+        )
+        desviacion_ppo_estandar = float(
+            np.std(resultados_ppo_estandar[nombre_escenario])
+        )
+        media_ppo_nr = float(np.mean(resultados_ppo_nr[nombre_escenario]))
+        desviacion_ppo_nr = float(np.std(resultados_ppo_nr[nombre_escenario]))
+        print(
+            f"{nombre_escenario:<15} | "
+            f"{media_ppo_estandar:6.1f} +/- {desviacion_ppo_estandar:5.1f}   | "
+            f"{media_ppo_nr:6.1f} +/- {desviacion_ppo_nr:5.1f}"
+        )
+
+    print("\n=== TABLA 2: SENSIBILIDAD DE MONTE CARLO EN DOMINIO C (3 SEMILLAS) ===")
+    print(f"{'Muestras (M)':<15} | {'Recompensa Media':<20} | {'Desv. Intra-Episodio':<20}")
+    print("-" * 62)
+    for cantidad_muestras in VALORES_MUESTRAS_MC:
+        recompensa_media_global = float(
+            np.mean(recompensas_medias_por_cantidad_muestras[cantidad_muestras])
+        )
+        desviacion_entre_semillas = float(
+            np.std(recompensas_medias_por_cantidad_muestras[cantidad_muestras])
+        )
+        desviacion_intra_episodio = float(
+            np.mean(
+                desviaciones_episodios_por_cantidad_muestras[cantidad_muestras]
+            )
+        )
+        print(
+            f"M = {cantidad_muestras:<11} | "
+            f"{recompensa_media_global:6.1f} +/- "
+            f"{desviacion_entre_semillas:5.1f}     | "
+            f"{desviacion_intra_episodio:8.1f}"
+        )
+
+    minimo_episodios_ppo_estandar = min(
+        len(historial) for historial in historiales_ppo_estandar
+    )
+    minimo_episodios_ppo_nr = min(
+        len(historial) for historial in historiales_ppo_nr
+    )
+
+    recompensas_ppo_estandar = np.array(
+        [
+            historial[:minimo_episodios_ppo_estandar]
+            for historial in historiales_ppo_estandar
+        ]
+    )
+    recompensas_ppo_nr = np.array(
+        [
+            historial[:minimo_episodios_ppo_nr]
+            for historial in historiales_ppo_nr
+        ]
+    )
+
+    def suavizar(historiales_por_semilla, ventana=15):
+        ventana_promedio = np.ones(ventana) / ventana
+        return np.array(
+            [
+                np.convolve(historial, ventana_promedio, mode="valid")
+                for historial in historiales_por_semilla
+            ]
+        )
+
+    recompensas_suavizadas_ppo_estandar = suavizar(recompensas_ppo_estandar)
+    recompensas_suavizadas_ppo_nr = suavizar(recompensas_ppo_nr)
+
+    plt.figure(figsize=(9, 4.5))
+    episodios_ppo_estandar = np.arange(
+        recompensas_suavizadas_ppo_estandar.shape[1]
+    )
+    episodios_ppo_nr = np.arange(recompensas_suavizadas_ppo_nr.shape[1])
+
+    plt.plot(
+        episodios_ppo_estandar,
+        recompensas_suavizadas_ppo_estandar.mean(axis=0),
+        label="PPO estandar",
+        color="#4C72B0",
+        linewidth=2,
+    )
+    plt.fill_between(
+        episodios_ppo_estandar,
+        recompensas_suavizadas_ppo_estandar.mean(axis=0)
+        - recompensas_suavizadas_ppo_estandar.std(axis=0),
+        recompensas_suavizadas_ppo_estandar.mean(axis=0)
+        + recompensas_suavizadas_ppo_estandar.std(axis=0),
+        color="#4C72B0",
+        alpha=0.2,
+    )
+
+    plt.plot(
+        episodios_ppo_nr,
+        recompensas_suavizadas_ppo_nr.mean(axis=0),
+        label="PPO + Network Randomization",
+        color="#DD8452",
+        linewidth=2,
+    )
+    plt.fill_between(
+        episodios_ppo_nr,
+        recompensas_suavizadas_ppo_nr.mean(axis=0)
+        - recompensas_suavizadas_ppo_nr.std(axis=0),
+        recompensas_suavizadas_ppo_nr.mean(axis=0)
+        + recompensas_suavizadas_ppo_nr.std(axis=0),
+        color="#DD8452",
+        alpha=0.2,
+    )
+
+    plt.xlabel("Episodio (media movil de 15 episodios)")
+    plt.ylabel("Recompensa acumulada")
+    plt.title("Recompensa durante el entrenamiento (promedio +/- std en 3 semillas)")
+    plt.ylim(0, 530)
+    plt.legend()
+    plt.grid(alpha=0.25)
+    plt.tight_layout()
+    plt.savefig("recompensas_entrenamiento.png", dpi=200)
+    plt.close()
+
+    nombres_escenarios = list(escenarios_evaluacion.keys())
+    posiciones_escenarios = np.arange(len(nombres_escenarios))
+    ancho_barras = 0.36
+
+    recompensas_medias_ppo_estandar = [
+        np.mean(resultados_ppo_estandar[nombre])
+        for nombre in nombres_escenarios
+    ]
+    desviaciones_ppo_estandar = [
+        np.std(resultados_ppo_estandar[nombre])
+        for nombre in nombres_escenarios
+    ]
+    recompensas_medias_ppo_nr = [
+        np.mean(resultados_ppo_nr[nombre]) for nombre in nombres_escenarios
+    ]
+    desviaciones_ppo_nr = [
+        np.std(resultados_ppo_nr[nombre]) for nombre in nombres_escenarios
+    ]
+
+    plt.figure(figsize=(9, 4.5))
+    plt.bar(
+        posiciones_escenarios - ancho_barras / 2,
+        recompensas_medias_ppo_estandar,
+        ancho_barras,
+        yerr=desviaciones_ppo_estandar,
+        capsize=4,
+        label="PPO estandar",
+        color="#4C72B0",
+    )
+    plt.bar(
+        posiciones_escenarios + ancho_barras / 2,
+        recompensas_medias_ppo_nr,
+        ancho_barras,
+        yerr=desviaciones_ppo_nr,
+        capsize=4,
+        label=f"PPO + NR (Monte Carlo M={NUMERO_MUESTRAS_MONTE_CARLO})",
+        color="#DD8452",
+    )
+    plt.xticks(posiciones_escenarios, nombres_escenarios)
+    plt.ylabel("Recompensa promedio (3 semillas)")
+    plt.ylim(0, 540)
+    plt.title("Comparacion de rendimiento por dominio")
+    plt.legend()
+    plt.grid(axis="y", alpha=0.25)
+    plt.tight_layout()
+    plt.savefig("comparacion_dominios.png", dpi=200)
+    plt.close()
+
+    recompensas_medias_mc = [
+        np.mean(recompensas_medias_por_cantidad_muestras[cantidad_muestras])
+        for cantidad_muestras in VALORES_MUESTRAS_MC
+    ]
+    desviaciones_entre_semillas_mc = [
+        np.std(recompensas_medias_por_cantidad_muestras[cantidad_muestras])
+        for cantidad_muestras in VALORES_MUESTRAS_MC
+    ]
+    desviaciones_intra_episodio_mc = [
+        np.mean(
+            desviaciones_episodios_por_cantidad_muestras[cantidad_muestras]
+        )
+        for cantidad_muestras in VALORES_MUESTRAS_MC
+    ]
+
+    figura_mc, eje_recompensa = plt.subplots(figsize=(8.5, 4.5))
+    color_recompensa, color_desviacion = "#2B5C8F", "#C44E52"
+    eje_recompensa.set_xlabel("Numero de muestras de Monte Carlo (M)")
+    eje_recompensa.set_ylabel(
+        "Recompensa promedio",
+        color=color_recompensa,
+        fontweight="bold",
+    )
+    eje_recompensa.errorbar(
+        VALORES_MUESTRAS_MC,
+        recompensas_medias_mc,
+        yerr=desviaciones_entre_semillas_mc,
+        marker="o",
+        capsize=4,
+        color=color_recompensa,
+        linewidth=2,
+        label="Recompensa promedio",
+    )
+    eje_recompensa.tick_params(axis="y", labelcolor=color_recompensa)
+    eje_recompensa.set_xticks(VALORES_MUESTRAS_MC)
+    eje_recompensa.set_ylim(0, 540)
+
+    eje_desviacion = eje_recompensa.twinx()
+    eje_desviacion.set_ylabel(
+        "Desviacion estandar intra-episodio",
+        color=color_desviacion,
+        fontweight="bold",
+    )
+    eje_desviacion.plot(
+        VALORES_MUESTRAS_MC,
+        desviaciones_intra_episodio_mc,
+        marker="s",
+        linestyle="--",
+        color=color_desviacion,
+        linewidth=2,
+        label="Desviacion estandar (varianza)",
+    )
+    eje_desviacion.tick_params(axis="y", labelcolor=color_desviacion)
+    eje_desviacion.grid(False)
+
+    plt.title("Sensibilidad del estimador Monte Carlo en Dominio C (3 semillas)")
+    figura_mc.tight_layout()
+    plt.savefig("efecto_monte_carlo.png", dpi=200)
+    plt.close()
 
     if MOSTRAR_GRAFICOS:
-        plt.figure(figsize=(10, 5))
-        plt.plot(
-            historial_ppo_estandar,
-            label="PPO estandar",
-            alpha=0.8,
-        )
-        plt.plot(
-            historial_ppo_aleatorizado,
-            label="PPO + Network Randomization",
-            alpha=0.8,
-        )
-        plt.xlabel("Episodio")
-        plt.ylabel("Recompensa")
-        plt.title("Recompensa durante el entrenamiento")
-        plt.legend()
-        plt.grid(alpha=0.25)
-        plt.tight_layout()
-        plt.savefig("recompensas_entrenamiento.png", dpi=150)
-
-        nombres_escenarios = list(escenarios.keys())
-        posiciones = np.arange(len(nombres_escenarios))
-        ancho = 0.36
-
-        medias_base = [
-            resultados["PPO Estandar"][nombre][0]
-            for nombre in nombres_escenarios
-        ]
-        desviaciones_base = [
-            resultados["PPO Estandar"][nombre][1]
-            for nombre in nombres_escenarios
-        ]
-        medias_aleatorizadas = [
-            resultados["PPO + NR (Monte Carlo)"][nombre][0]
-            for nombre in nombres_escenarios
-        ]
-        desviaciones_aleatorizadas = [
-            resultados["PPO + NR (Monte Carlo)"][nombre][1]
-            for nombre in nombres_escenarios
-        ]
-
-        plt.figure(figsize=(10, 5))
-        plt.bar(
-            posiciones - ancho / 2,
-            medias_base,
-            ancho,
-            yerr=desviaciones_base,
-            capsize=4,
-            label="PPO estandar",
-        )
-        plt.bar(
-            posiciones + ancho / 2,
-            medias_aleatorizadas,
-            ancho,
-            yerr=desviaciones_aleatorizadas,
-            capsize=4,
-            label="PPO + NR (Monte Carlo)",
-        )
-        plt.xticks(posiciones, nombres_escenarios)
-        plt.ylabel("Recompensa promedio")
-        plt.ylim(0, 520)
-        plt.title("Comparacion de rendimiento por dominio")
-        plt.legend()
-        plt.grid(axis="y", alpha=0.25)
-        plt.tight_layout()
-        plt.savefig("comparacion_dominios.png", dpi=150)
         plt.show()
-
-    print("\nArchivos generados:")
-    print("- recompensas_entrenamiento.png")
-    print("- comparacion_dominios.png")
