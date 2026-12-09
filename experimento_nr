@@ -30,6 +30,7 @@ EPOCAS_POR_ACTUALIZACION = 10
 TAMANO_MINILOTE = 64
 
 CANTIDAD_EPISODIOS_EVALUACION = 50
+NIVELES_RUIDO_GAUSSIANO = [0.0, 0.05, 0.10, 0.20, 0.30]
 MOSTRAR_GRAFICOS = False
 
 DISPOSITIVO_COMPUTO = torch.device(
@@ -389,6 +390,28 @@ def predecir_monte_carlo(
     return probabilidades.mean(dim=0, keepdim=True)
 
 
+def estimar_desviacion_observaciones(
+    cantidad_episodios: int = 20,
+    semilla: int = 9876,
+) -> np.ndarray:
+    """Estima la desviacion de cada observacion usando una politica aleatoria."""
+    entorno = gym.make(ID_ENTORNO)
+    observaciones = []
+
+    for indice_episodio in range(cantidad_episodios):
+        estado, _ = entorno.reset(seed=semilla + indice_episodio)
+        terminado = False
+
+        while not terminado:
+            observaciones.append(estado.copy())
+            accion = entorno.action_space.sample()
+            estado, _, fin_natural, truncado, _ = entorno.step(accion)
+            terminado = fin_natural or truncado
+
+    entorno.close()
+    return np.std(np.asarray(observaciones), axis=0).astype(np.float32)
+
+
 def evaluar_agente(
     modelo_actor_critico: RedActorCritico,
     usar_monte_carlo: bool,
@@ -396,6 +419,8 @@ def evaluar_agente(
     numero_muestras_mc: int = NUMERO_MUESTRAS_MONTE_CARLO,
     numero_episodios: int = CANTIDAD_EPISODIOS_EVALUACION,
     semilla_base_eval: int = 2000,
+    nivel_ruido_gaussiano: float = 0.0,
+    desviacion_observaciones: np.ndarray = None,
 ):
     entorno = gym.make(ID_ENTORNO)
     recompensas_episodios = []
@@ -409,6 +434,18 @@ def evaluar_agente(
 
         while not episodio_terminado:
             estado_transformado = estado_actual * escala_estado
+            if nivel_ruido_gaussiano > 0.0:
+                if desviacion_observaciones is None:
+                    raise ValueError(
+                        "Se necesita la desviacion de las observaciones para agregar ruido."
+                    )
+                ruido = np.random.normal(
+                    loc=0.0,
+                    scale=nivel_ruido_gaussiano * desviacion_observaciones,
+                    size=estado_transformado.shape,
+                ).astype(np.float32)
+                estado_transformado = estado_transformado + ruido
+
             estado_tensor = torch.as_tensor(
                 estado_transformado,
                 dtype=torch.float32,
@@ -466,6 +503,16 @@ if __name__ == "__main__":
         nombre_escenario: [] for nombre_escenario in escenarios_evaluacion
     }
 
+    resultados_ruido_ppo = {
+        nivel: [] for nivel in NIVELES_RUIDO_GAUSSIANO
+    }
+    resultados_ruido_ppo_nr = {
+        nivel: [] for nivel in NIVELES_RUIDO_GAUSSIANO
+    }
+
+    desviacion_observaciones = estimar_desviacion_observaciones()
+    print("Desviacion empirica de observaciones:", desviacion_observaciones)
+
     recompensas_medias_por_cantidad_muestras = {
         cantidad_muestras: [] for cantidad_muestras in VALORES_MUESTRAS_MC
     }
@@ -510,6 +557,27 @@ if __name__ == "__main__":
             )
             resultados_ppo_nr[nombre_escenario].append(recompensa_media_ppo_nr)
 
+        for nivel_ruido in NIVELES_RUIDO_GAUSSIANO:
+            recompensa_ppo_ruido, _ = evaluar_agente(
+                modelo_ppo_estandar,
+                usar_monte_carlo=False,
+                escala_estado=np.ones(DIMENSION_ESTADO, dtype=np.float32),
+                numero_episodios=CANTIDAD_EPISODIOS_EVALUACION,
+                nivel_ruido_gaussiano=nivel_ruido,
+                desviacion_observaciones=desviacion_observaciones,
+            )
+            recompensa_nr_ruido, _ = evaluar_agente(
+                modelo_ppo_nr,
+                usar_monte_carlo=True,
+                escala_estado=np.ones(DIMENSION_ESTADO, dtype=np.float32),
+                numero_muestras_mc=NUMERO_MUESTRAS_MONTE_CARLO,
+                numero_episodios=CANTIDAD_EPISODIOS_EVALUACION,
+                nivel_ruido_gaussiano=nivel_ruido,
+                desviacion_observaciones=desviacion_observaciones,
+            )
+            resultados_ruido_ppo[nivel_ruido].append(recompensa_ppo_ruido)
+            resultados_ruido_ppo_nr[nivel_ruido].append(recompensa_nr_ruido)
+
         escala_dominio_c = escenarios_evaluacion["Dominio C"]
         for cantidad_muestras in VALORES_MUESTRAS_MC:
             recompensa_media, desviacion_episodios = evaluar_agente(
@@ -525,6 +593,20 @@ if __name__ == "__main__":
             desviaciones_episodios_por_cantidad_muestras[
                 cantidad_muestras
             ].append(desviacion_episodios)
+
+    print("\n=== TABLA: ROBUSTEZ FRENTE A RUIDO GAUSSIANO (MEDIA +/- STD SOBRE 3 SEMILLAS) ===")
+    print(f"{'Ruido':<10} | {'PPO Estandar':<20} | {'PPO + NR':<20}")
+    print("-" * 58)
+    for nivel_ruido in NIVELES_RUIDO_GAUSSIANO:
+        media_ppo = float(np.mean(resultados_ruido_ppo[nivel_ruido]))
+        std_ppo = float(np.std(resultados_ruido_ppo[nivel_ruido]))
+        media_nr = float(np.mean(resultados_ruido_ppo_nr[nivel_ruido]))
+        std_nr = float(np.std(resultados_ruido_ppo_nr[nivel_ruido]))
+        print(
+            f"{nivel_ruido * 100:>5.0f}%     | "
+            f"{media_ppo:6.1f} +/- {std_ppo:5.1f}      | "
+            f"{media_nr:6.1f} +/- {std_nr:5.1f}"
+        )
 
     print("\n=== TABLA 1: GENERALIZACION POR DOMINIO (MEDIA +/- STD SOBRE 3 SEMILLAS) ===")
     print(f"{'Escenario':<15} | {'PPO Estandar':<18} | {'PPO + NR (M=10)':<18}")
@@ -754,6 +836,50 @@ if __name__ == "__main__":
     plt.title("Sensibilidad del estimador Monte Carlo en Dominio C (3 semillas)")
     figura_mc.tight_layout()
     plt.savefig("efecto_monte_carlo.png", dpi=200)
+    plt.close()
+
+    medias_ruido_ppo = [
+        np.mean(resultados_ruido_ppo[nivel]) for nivel in NIVELES_RUIDO_GAUSSIANO
+    ]
+    stds_ruido_ppo = [
+        np.std(resultados_ruido_ppo[nivel]) for nivel in NIVELES_RUIDO_GAUSSIANO
+    ]
+    medias_ruido_nr = [
+        np.mean(resultados_ruido_ppo_nr[nivel]) for nivel in NIVELES_RUIDO_GAUSSIANO
+    ]
+    stds_ruido_nr = [
+        np.std(resultados_ruido_ppo_nr[nivel]) for nivel in NIVELES_RUIDO_GAUSSIANO
+    ]
+
+    plt.figure(figsize=(8.5, 4.5))
+    niveles_porcentaje = [nivel * 100 for nivel in NIVELES_RUIDO_GAUSSIANO]
+    plt.errorbar(
+        niveles_porcentaje,
+        medias_ruido_ppo,
+        yerr=stds_ruido_ppo,
+        marker="o",
+        capsize=4,
+        label="PPO estandar",
+        linewidth=2,
+    )
+    plt.errorbar(
+        niveles_porcentaje,
+        medias_ruido_nr,
+        yerr=stds_ruido_nr,
+        marker="s",
+        capsize=4,
+        label="PPO + Network Randomization",
+        linewidth=2,
+    )
+    plt.xlabel("Nivel de ruido gaussiano (% de la desviacion empirica)")
+    plt.ylabel("Recompensa promedio")
+    plt.title("Robustez frente a ruido gaussiano (promedio +/- std entre semillas)")
+    plt.xticks(niveles_porcentaje)
+    plt.ylim(0, 540)
+    plt.legend()
+    plt.grid(alpha=0.25)
+    plt.tight_layout()
+    plt.savefig("robustez_ruido_gaussiano.png", dpi=200)
     plt.close()
 
     if MOSTRAR_GRAFICOS:
